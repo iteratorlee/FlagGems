@@ -77,3 +77,33 @@ def test_masked_fill_scalar_inplace():
         is_inplace=True,
     )
     bench.run()
+
+
+class AscendMaskedFillBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        x = torch.arange(4096, device=self.device, dtype=dtype)
+        yield x, x.remainder(2) == 0, 0
+
+
+@pytest.mark.masked_fill
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend masked_fill workload"
+)
+def test_masked_fill_ascend_trace():
+    bench = AscendMaskedFillBenchmark(
+        op_name="masked_fill", torch_op=torch.masked_fill, dtypes=[torch.int64]
+    )
+    bench.set_gems(flag_gems.masked_fill)
+    bench.run()
+
+
+@pytest.mark.masked_fill_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend masked_fill_ workload"
+)
+def test_masked_fill_ascend_trace_inplace():
+    bench = AscendMaskedFillBenchmark(
+        op_name="masked_fill_", torch_op=torch.Tensor.masked_fill_, dtypes=[torch.int64]
+    )
+    bench.set_gems(flag_gems.masked_fill_)
+    bench.run()

@@ -414,3 +414,41 @@ def test_masked_fill_complex_aliasing_device_scalar_is_snapshotted(value_view):
     )
     assert actual is actual_input
     utils.gems_assert_equal(actual_base, expected_base)
+
+
+@pytest.mark.masked_fill
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend masked_fill workload"
+)
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("value", [0, 2**63 - 1, -(2**63) + 13, -1])
+def test_masked_fill_ascend_trace_int64(value, inplace):
+    x = torch.arange(-4096, 4097) * (2**32 + 5)
+    mask = x.remainder(7) < 3
+    inp = x.to(flag_gems.device)
+    fn = flag_gems.masked_fill_ if inplace else flag_gems.masked_fill
+    actual = fn(inp, mask.to(flag_gems.device), value)
+    assert (actual.data_ptr() == inp.data_ptr()) == inplace
+    assert torch.equal(actual.cpu(), x.masked_fill(mask, value))
+
+
+@pytest.mark.masked_fill
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend masked_fill workload"
+)
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("short", [False, True])
+def test_masked_fill_ascend_trace_rows(inplace, short):
+    if short:
+        x = torch.arange(1025 * 6, dtype=torch.int32).view(1025, 6)
+        mask = torch.arange(len(x)).view(-1, 1).remainder(3) == 0
+    else:
+        x = torch.randn(27, 64, 512, dtype=torch.bfloat16)
+        mask = torch.arange(len(x)).view(-1, 1, 1).remainder(3) == 0
+    fn = flag_gems.masked_fill_ if inplace else flag_gems.masked_fill
+    actual = fn(x.to(flag_gems.device), mask.to(flag_gems.device), -3)
+    assert torch.equal(
+        actual.cpu().view(torch.int16), x.masked_fill(mask, -3).view(torch.int16)
+    )

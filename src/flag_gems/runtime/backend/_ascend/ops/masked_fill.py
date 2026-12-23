@@ -13,151 +13,182 @@
 # limitations under the License.
 
 import logging
+import struct
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-from flag_gems.utils import broadcastable_to, libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.ops.masked_fill import _scalar_payload
+from flag_gems.ops.masked_fill import masked_fill as _generic_fill
+from flag_gems.ops.masked_fill import masked_fill_ as _generic_fill_
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM, get_vector_core_count
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 
 logger = logging.getLogger(__name__)
 
 
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("masked_fill"), key=["N"])
 @triton.jit
-def masked_fill_kernel(
-    inp,
-    expand_mask,
-    value,
+def _fill_words_kernel(
+    x,
+    mask,
     out,
-    N,
-    BLOCK_SIZE: tl.constexpr,
-    BLOCK_SIZE_SUB: tl.constexpr,
+    n,
+    low,
+    high,
+    imag_low,
+    imag_high,
+    COMPLEX: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    pid = ext.program_id(axis=0)
-    base_offset = pid * BLOCK_SIZE
-
-    # 计算需要处理的总块数
-    num_sub_blocks = BLOCK_SIZE // BLOCK_SIZE_SUB
-
-    # 循环处理每个子块
-    for sub_block_idx in range(num_sub_blocks):
-        # 计算当前子块的偏移量
-        sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
-        offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
-        mask = offsets < N
-
-        # 加载 input 和 mask
-        input_vals = tl.load(inp + offsets, mask=mask, other=0)
-        fill_mask_vals = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
-
-        # 先写入原始输入
-        tl.store(out + offsets, input_vals, mask=mask)
-
-        # 再在需要填充的位置覆盖写入 value
-        value_to_write = tl.full([BLOCK_SIZE_SUB], value, dtype=input_vals.dtype)
-        overwrite_vals = tl.where(
-            fill_mask_vals, value_to_write, tl.load(out + offsets, mask=mask, other=0)
-        )
-        tl.store(out + offsets, overwrite_vals, mask=mask)
+    # A 64-bit select is scalarized on Ascend. Select both words with the
+    # same predicate and write the interleaved result in a single pass.
+    words = tl.arange(0, 2)
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        keep = i < n
+        offsets = 2 * i[:, None] + words[None, :]
+        if COMPLEX:
+            fill = tl.load(mask + i // 2, keep, other=False)
+            imaginary = (i & 1) != 0
+            lo = tl.where(imaginary, imag_low, low)
+            hi = tl.where(imaginary, imag_high, high)
+        else:
+            fill = tl.load(mask + i, keep, other=False)
+            lo, hi = low, high
+        a, b = tl.split(tl.load(x + offsets, keep[:, None], other=0))
+        result = tl.join(tl.where(fill, lo, a), tl.where(fill, hi, b))
+        tl.store(out + offsets, result, keep[:, None])
 
 
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("masked_fill"), key=["N"])
 @triton.jit
-def masked_fill_kernel_self(
-    inp, expand_mask, value, N, BLOCK_SIZE: tl.constexpr, BLOCK_SIZE_SUB: tl.constexpr
+def _fill_short_rows_kernel(
+    x, mask, out, value, rows, WIDTH: tl.constexpr, BLOCK: tl.constexpr
 ):
-    pid = ext.program_id(axis=0)
-    base_offset = pid * BLOCK_SIZE
+    for pid in range(tl.program_id(0), tl.cdiv(rows, BLOCK), tl.num_programs(0)):
+        row = pid * BLOCK + tl.arange(0, BLOCK)
+        live = row < rows
+        fill = tl.load(mask + row, live, other=False)
+        i = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
+        a = tl.load(x + i, live[:, None], other=0)
+        tl.store(out + i, tl.where(fill[:, None], value, a), live[:, None])
 
-    # 计算需要处理的总块数
-    num_sub_blocks = BLOCK_SIZE // BLOCK_SIZE_SUB
 
-    # 循环处理每个子块
-    for sub_block_idx in range(num_sub_blocks):
-        # 计算当前子块的偏移量
-        sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
-        offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
-        mask = offsets < N
+@triton.jit
+def _fill_rows_kernel(
+    x,
+    mask,
+    out,
+    value,
+    tiles,
+    PARTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    INPLACE: tl.constexpr,
+):
+    for pid in range(tl.program_id(0), tiles, tl.num_programs(0)):
+        offsets = pid * BLOCK + tl.arange(0, BLOCK)
+        if tl.load(mask + pid // PARTS):
+            tl.store(out + offsets, tl.full((BLOCK,), value, x.dtype.element_ty))
+        elif not INPLACE:
+            tl.store(out + offsets, tl.load(x + offsets))
 
-        # 加载 expand_mask
-        fill_mask = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
 
-        # 构造写入的值：fill_mask==1 用 value，fill_mask==0 保留原值
-        orig = tl.load(inp + offsets, mask=mask, other=0)
-        value_vec = tl.full([BLOCK_SIZE_SUB], value, dtype=orig.dtype)
-        result = tl.where(fill_mask, value_vec, orig)
-
-        # 存储结果
-        tl.store(inp + offsets, result, mask=mask)
+def _fill_dense(inp, mask, value, inplace):
+    if (
+        inp.dtype in (torch.bfloat16, torch.int32)
+        and mask.dtype == torch.bool
+        and inp.device == mask.device
+        and inp.device.type == "npu"
+        and inp.ndim >= 2
+        and mask.ndim == inp.ndim
+        and mask.size(0) == mask.numel() == inp.size(0)
+        and inp.is_contiguous()
+        and mask.is_contiguous()
+        and 0 < inp.numel() < 2**31
+        and type(value) is int
+        and -256 <= value <= 256
+        and not inp.is_neg()
+    ):
+        width = inp.numel() // inp.size(0)
+        if inp.dtype == torch.int32 and 1 < width <= 16:
+            rows = inp.size(0)
+            block = 64
+            out = inp if inplace else torch.empty_like(inp)
+            cores = get_vector_core_count(inp.device, CORE_NUM)
+            launch(
+                _fill_short_rows_kernel,
+                min(cores, triton.cdiv(rows, block)),
+                (inp, mask, out),
+                (value, rows, width, block),
+            )
+            return out
+        block = 8192
+        if inp.dtype == torch.bfloat16 and width % block == 0:
+            out = inp if inplace else torch.empty_like(inp)
+            tiles = inp.numel() // block
+            cores = get_vector_core_count(inp.device, CORE_NUM)
+            launch(
+                _fill_rows_kernel,
+                min(cores, tiles),
+                (inp, mask, out),
+                (value, tiles, width // block, block, inplace),
+            )
+            return out
+    if not (
+        inp.dtype in (torch.int64, torch.float64, torch.complex128)
+        and inp.device.type == "npu"
+        and mask.dtype == torch.bool
+        and mask.shape == inp.shape
+        and mask.device == inp.device
+        and inp.is_contiguous()
+        and mask.is_contiguous()
+        and 0 < inp.numel() < (2**29 if inp.is_complex() else 2**30)
+        and not inp.is_conj()
+        and not inp.is_neg()
+        and isinstance(value, (int, float, complex))
+    ):
+        return None
+    # Pass double payloads as integer words so the scalar ABI cannot round
+    # them to FP32. The complex path selects both components with one mask.
+    if inp.is_complex():
+        payload = complex(value)
+        low, high, imag_low, imag_high = struct.unpack(
+            "<iiii", struct.pack("<dd", payload.real, payload.imag)
+        )
+    else:
+        bits, _ = _scalar_payload(value, inp.dtype)
+        low, high = struct.unpack("<ii", struct.pack("<q", bits))
+        imag_low = imag_high = 0
+    out = inp if inplace else torch.empty_like(inp)
+    n = inp.numel() * (2 if inp.is_complex() else 1)
+    block = 256 if n < 32768 else 1024
+    cores = get_vector_core_count(inp.device, CORE_NUM)
+    launch(
+        _fill_words_kernel,
+        min(cores, triton.cdiv(n, block)),
+        (
+            inp.unsqueeze(-1).view(torch.int32),
+            mask,
+            out.unsqueeze(-1).view(torch.int32),
+        ),
+        (n, low, high, imag_low, imag_high, inp.is_complex(), block),
+    )
+    return out
 
 
 def masked_fill(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
-
-    inp = inp.contiguous()
-    mask = mask.contiguous()
-    expand_mask = mask.expand(inp.shape)
-    out = torch.empty_like(inp, dtype=inp.dtype, device=inp.device)
-
-    N = inp.numel()
-    if N == 0:
-        return out
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    masked_fill_kernel[grid](inp, expand_mask.to(torch.int), value, out, N)
-    return out
+    result = _fill_dense(inp, mask, value, False)
+    if result is not None:
+        return result
+    # The shared implementation handles mutual broadcast, checked scalar
+    # conversion and complex or strided tensors without materializing a mask.
+    return _generic_fill(inp, mask, value)
 
 
 def masked_fill_(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL_")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        # inp is a single-value
-        if mask.item():
-            inp[()] = value
-        return inp
-
-    inp = inp.contiguous()
-    mask = mask.contiguous()
-    expand_mask = mask.expand(inp.shape)
-
-    N = inp.numel()
-    if N == 0:
-        return inp
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    masked_fill_kernel_self[grid](inp, expand_mask.to(torch.int), value, N)
-    return inp
+    result = _fill_dense(inp, mask, value, True)
+    if result is not None:
+        return result
+    return _generic_fill_(inp, mask, value)
