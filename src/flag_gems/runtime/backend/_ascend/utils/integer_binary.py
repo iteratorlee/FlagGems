@@ -79,8 +79,11 @@ def _integer_binary_kernel(
             a = _gather_words(words, source)
         elif MIXED:
             k = pid * BLOCK + tl.arange(0, BLOCK)
-            lo = tl.load(x + k, k < n, other=0)
-            a = tl.reshape(tl.join(lo, lo >> 31), (2 * BLOCK,))
+            # Duplicate before sign extension. FlagTree 3.5 can miscompile
+            # a flattened join of the low word and its sign.
+            words = tl.load(x + k, k < n, other=0)
+            lo = _gather_words(words, lane >> 1)
+            a = tl.where(odd != 0, lo >> 31, lo)
         else:
             a = tl.load(x + i, live, other=0)
         if not WIDTH:
