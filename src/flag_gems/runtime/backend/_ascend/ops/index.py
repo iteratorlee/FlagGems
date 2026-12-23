@@ -23,7 +23,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.index import index as _generic_index
+from flag_gems.ops.index import index_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM, get_vector_core_count
 from flag_gems.utils import libentry
@@ -1048,9 +1048,23 @@ def _index_impl(inp, indices):
     return out
 
 
+class _Index(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.input_size = inp.shape
+        ctx.save_for_backward(*indices)
+        # Keep the bounded Ascend launch even when recording gradients.
+        # A flattened grid can exceed coreDim for large trailing dimensions.
+        return _index_impl(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return index_backward(grad_output, ctx.saved_tensors, ctx.input_size), None
+
+
 def index(inp, indices):
     logger.debug("GEMS_ASCEND INDEX")
     with torch_device_fn.device(inp.device):
         if torch.is_grad_enabled() and inp.requires_grad:
-            return _generic_index(inp, indices)
+            return _Index.apply(inp, indices)
         return _index_impl(inp, indices)
