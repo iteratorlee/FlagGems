@@ -124,3 +124,19 @@ def test_index_backward():
         is_backward=True,
     )
     bench.run()
+
+
+class AscendIndexBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        x = torch.arange(3, device=self.device, dtype=dtype).reshape(1, 3)
+        yield x, [torch.randint(-1, 1, (32768,), device=self.device, dtype=dtype)]
+
+
+@pytest.mark.index
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend index workload")
+def test_index_ascend_trace():
+    bench = AscendIndexBenchmark(
+        op_name="index", torch_op=torch.ops.aten.index.Tensor, dtypes=[torch.int64]
+    )
+    bench.set_gems(flag_gems.index)
+    bench.run()

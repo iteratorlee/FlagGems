@@ -23,7 +23,9 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.index import index as _generic_index
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM, get_vector_core_count
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -800,9 +802,160 @@ def _gather_function(
     return module.kernel, broadcast_numel if scalar_indices else None
 
 
+@triton.jit
+def _index_one_row_kernel(
+    x, ids, out, valid, rows, width, DEVICE_CHECK: tl.constexpr, BLOCK: tl.constexpr
+):
+    # A single token selects a contiguous hidden state. Each core copies a
+    # range of that state and only needs to normalize the index once.
+    idx = tl.load(ids)
+    ok = (idx >= -rows) & (idx < rows)
+    row = tl.where(ok, tl.where(idx < 0, idx + rows, idx), 0).to(tl.int32)
+    for pid in range(tl.program_id(0), tl.cdiv(width, BLOCK), tl.num_programs(0)):
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        live = i < width
+        tl.store(out + i, tl.load(x + row * width + i, live, other=0), live)
+    if DEVICE_CHECK:
+        if not ok:
+            tl.device_assert(False, "index out of bounds")
+    else:
+        tl.store(valid + tl.program_id(0), ok)
+
+
+@triton.jit
+def _index_integer_kernel(
+    x,
+    ids,
+    out,
+    valid,
+    n,
+    size,
+    WIDE: tl.constexpr,
+    REPEAT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    DEVICE_CHECK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Check both halves of the index before narrowing the address arithmetic.
+    # A valid index in this path always fits a signed 32-bit offset.
+    good = tl.full((), True, tl.int1)
+    if REPEAT:
+        col = tl.arange(0, WIDTH)
+        row = tl.load(x + col)
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        live = i < n
+        if WIDE:
+            word = i[:, None] * 2 + tl.arange(0, 2)[None, :]
+            idx, hi = tl.split(tl.load(ids + word, live[:, None], other=0))
+            ok = (hi == (idx >> 31)) & (idx >= -size) & (idx < size)
+        else:
+            idx = tl.load(ids + i, live, other=0)
+            ok = (idx >= -size) & (idx < size)
+        good &= tl.min(ok.to(tl.int32), 0) != 0
+        if REPEAT:
+            # Both 0 and -1 select the only possible row.
+            values = tl.broadcast_to(row[None, :], (BLOCK, WIDTH))
+            tl.store(out + i[:, None] * WIDTH + col[None, :], values, live[:, None])
+        else:
+            offset = tl.where(ok, tl.where(idx < 0, idx + size, idx), 0)
+            tl.store(out + i, tl.load(x + offset), live)
+    if DEVICE_CHECK:
+        if not good:
+            tl.device_assert(False, "index out of bounds")
+    else:
+        tl.store(valid + tl.program_id(0), good)
+
+
+def _index_first_axis(inp, ids):
+    if not (
+        inp.ndim in (1, 2)
+        and ids is not None
+        and ids.dtype in (torch.int32, torch.int64)
+        and ids.device == inp.device
+        and ids.is_contiguous()
+        and inp.is_contiguous()
+        and 0 < inp.size(0) < 2**30
+        and 0 < ids.numel() < 2**30
+    ):
+        return None
+    capturing = torch_device_fn.is_current_stream_capturing()
+    cores = get_vector_core_count(inp.device, CORE_NUM)
+    if (
+        inp.ndim == 2
+        and ids.numel() == 1
+        and inp.dtype == torch.bfloat16
+        and 0 < inp.numel() < 2**31
+    ):
+        width = inp.size(1)
+        out = inp.new_empty((*ids.shape, width))
+        programs = min(cores, triton.cdiv(width, 512))
+        valid = None if capturing else inp.new_empty((programs,), dtype=torch.int32)
+        _index_one_row_kernel[(programs,)](
+            inp.view(torch.int16),
+            ids,
+            out.view(torch.int16),
+            valid,
+            inp.size(0),
+            width,
+            capturing,
+            512,
+            debug=capturing,
+        )
+        if not capturing and not all(valid.cpu().tolist()):
+            raise IndexError(
+                f"index is out of bounds for dimension with size {inp.size(0)}"
+            )
+        return out
+    if inp.dtype not in (torch.int32, torch.int64):
+        return None
+    repeat = inp.ndim == 2
+    width = inp.size(1) if repeat else 1
+    if repeat and (inp.size(0) != 1 or not 1 <= width <= 16):
+        return None
+    if ids.numel() * width >= 2**30:
+        return None
+    out = inp.new_empty((*ids.shape, *inp.shape[1:]))
+    n = ids.numel()
+    block = 256 if repeat else 512
+    if n < 128:
+        block = 16 if n <= 16 else 64
+    programs = min(cores, triton.cdiv(n, block))
+    valid = None if capturing else inp.new_empty((programs,), dtype=torch.int32)
+    if repeat and inp.dtype == torch.int64:
+        x = inp.unsqueeze(-1).view(torch.int32)
+        dst = out.unsqueeze(-1).view(torch.int32)
+        width *= 2
+    else:
+        x, dst = inp, out
+    _index_integer_kernel[(programs,)](
+        x,
+        ids.unsqueeze(-1).view(torch.int32),
+        dst,
+        valid,
+        n,
+        inp.size(0),
+        ids.dtype == torch.int64,
+        repeat,
+        width,
+        capturing,
+        block,
+        debug=capturing,
+    )
+    if not capturing and not all(valid.cpu().tolist()):
+        raise IndexError(
+            f"index is out of bounds for dimension with size {inp.size(0)}"
+        )
+    return out
+
+
 def _index_impl(inp, indices):
     if not indices:
         raise ValueError("at least one index must be provided")
+    if len(indices) == 1:
+        result = _index_first_axis(inp, indices[0])
+        if result is not None:
+            return result
     if all(item is None for item in indices):
         raise IndexError("Index out of range")
     expanded = []
@@ -898,4 +1051,6 @@ def _index_impl(inp, indices):
 def index(inp, indices):
     logger.debug("GEMS_ASCEND INDEX")
     with torch_device_fn.device(inp.device):
+        if torch.is_grad_enabled() and inp.requires_grad:
+            return _generic_index(inp, indices)
         return _index_impl(inp, indices)

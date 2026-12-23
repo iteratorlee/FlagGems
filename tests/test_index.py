@@ -713,3 +713,37 @@ def test_index_large_sparse_noncontiguous(dtype, extent):
     actual = flag_gems.index(inp, [index])
     expected = cpu.transpose(0, 1)[torch.tensor([0, -1])]
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.index
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend index workload")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("repeat", [True, False])
+def test_index_ascend_trace_integer(dtype, repeat):
+    x = torch.tensor([[2**50, -(2**42), -1]]) if repeat else torch.arange(113)
+    ids = torch.arange(32771, dtype=dtype).remainder(2 * len(x)) - len(x)
+    actual = flag_gems.index(x.to(flag_gems.device), [ids.to(flag_gems.device)])
+    assert torch.equal(actual.cpu(), x[ids])
+
+
+@pytest.mark.index
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend index workload")
+@pytest.mark.parametrize("invalid", [-4, 3, 2**32, -(2**32)])
+def test_index_ascend_trace_bounds(invalid):
+    x = torch.arange(3, device=flag_gems.device)
+    ids = torch.tensor([-3, invalid, -1], device=flag_gems.device)
+    with pytest.raises(IndexError):
+        flag_gems.index(x, [ids])
+
+
+@pytest.mark.index
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend index workload")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_index_ascend_trace_one_row(dtype):
+    x = torch.randn(7, 5121, dtype=torch.bfloat16)
+    ids = torch.tensor([-2], dtype=dtype)
+    actual = flag_gems.index(x.to(flag_gems.device), [ids.to(flag_gems.device)])
+    assert torch.equal(actual.cpu(), x[ids])
+    bad = torch.tensor([2**32 if dtype == torch.int64 else -8], dtype=dtype)
+    with pytest.raises(IndexError):
+        flag_gems.index(x.to(flag_gems.device), [bad.to(flag_gems.device)])
