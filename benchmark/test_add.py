@@ -68,3 +68,17 @@ def test_add_backward():
     # The Autograd fallthrough routes torch.add through AddFunction, so the
     # candidate measures the same registered path used by applications.
     bench.run()
+
+
+class AscendAddBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        x = torch.randint(-128, 128, (32768, 2, 24), device=self.device, dtype=dtype)
+        yield x, torch.randint(-128, 128, (2, 24), device=self.device, dtype=dtype)
+
+
+@pytest.mark.add
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend add workload")
+def test_add_ascend_trace():
+    bench = AscendAddBenchmark(op_name="add", torch_op=torch.add, dtypes=[torch.int64])
+    bench.set_gems(flag_gems.add)
+    bench.run()

@@ -539,6 +539,7 @@ from .special_xlogy_ import special_xlogy_
 from .square_ import square_
 from .squeeze_copy import squeeze_copy
 from .stack import stack
+from .sub import sub
 from .subtract import subtract
 from .subtract_ import subtract_
 from .sum import sum, sum_dim, sum_dim_out, sum_out
@@ -1176,6 +1177,7 @@ __all__ = [
     "square_",
     "squeeze_copy",
     "stack",
+    "sub",
     "subtract",
     "subtract_",
     "sum",

@@ -118,3 +118,17 @@ def test_sub_backward_scalar(scalar_first):
         is_backward=True,
     )
     bench.run()
+
+
+class AscendSubBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        x = torch.randint(-128, 128, (1024, 512), device=self.device, dtype=dtype)
+        yield x, torch.randint_like(x, -128, 128)
+
+
+@pytest.mark.sub
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sub workload")
+def test_sub_ascend_trace():
+    bench = AscendSubBenchmark(op_name="sub", torch_op=torch.sub, dtypes=[torch.int64])
+    bench.set_gems(flag_gems.sub)
+    bench.run()

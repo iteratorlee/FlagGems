@@ -385,3 +385,43 @@ def test_sub_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.sub_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+@pytest.mark.sub
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sub workload")
+@pytest.mark.parametrize("rhs", ["dense", "suffix", "scalar"])
+def test_sub_ascend_trace_int64(rhs):
+    # Exercise low-word carry/borrow, signed overflow and a partial final tile.
+    shape = (1703, 2, 24)
+    gen = torch.Generator().manual_seed(397)
+    x = torch.randint(-(2**62), 2**62, shape, generator=gen)
+    x.view(-1)[:6] = torch.tensor([2**63 - 1, -(2**63), 2**32 - 1, 0, -1, 2**32])
+    if rhs == "scalar":
+        y = torch.tensor(1)
+    else:
+        y = torch.randint(
+            -(2**62), 2**62, shape if rhs == "dense" else shape[1:], generator=gen
+        )
+        y.view(-1)[:6] = torch.tensor([1, 1, 1, -1, 2**32, 1])
+    result = flag_gems.sub(x.to(flag_gems.device), y.to(flag_gems.device))
+    assert torch.equal(result.cpu(), torch.sub(x, y))
+
+
+@pytest.mark.sub
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sub workload")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_sub_ascend_trace_broadcast(mixed):
+    if mixed:
+        x = torch.arange(-15000, 15001, dtype=torch.int32)
+        y = torch.arange(len(x), dtype=torch.int64) * (2**32 - 1)
+    else:
+        x = (torch.arange(327) * (2**32 - 7)).view(-1, 1)
+        y = torch.tensor([0, 2**32 - 1, -1, -(2**63)]).repeat(1)
+    actual = flag_gems.sub(x.to(flag_gems.device), y.to(flag_gems.device))
+    assert actual.dtype == torch.int64
+    assert torch.equal(actual.cpu(), torch.sub(x, y))
+    if not mixed:
+        reverse = flag_gems.sub(
+            y.reshape(1, -1).to(flag_gems.device), x.to(flag_gems.device)
+        )
+        assert torch.equal(reverse.cpu(), y - x)

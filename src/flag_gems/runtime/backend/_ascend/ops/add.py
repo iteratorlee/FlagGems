@@ -18,14 +18,13 @@ The vendor registry re-exports this module's ``add`` as the public
 ``flag_gems.add`` on Ascend.  The generic pointwise_dynamic-generated kernel
 adds per-element reindex and a fixed 512-element tile; on 910B that measured
 ~2x slower than the aclnn native op (graph double-loop 2026-11-03: fg 4.66us
-vs native 2.27us), so this override serves the same-dtype contiguous
-same-shape case with a python scalar alpha == 1 from a persistent
-flat-offset kernel, and delegates everything else to the generic
-implementation from ``flag_gems.ops.add`` unchanged:
+vs native 2.27us). This override covers dense floating point pairs, FP32
+inputs with a wrapped CPU double, and dense or suffix-broadcast int64
+inputs. The generic implementation handles the remaining cases:
 
 * alpha != 1 (the kernel adds directly; a multiply-based kernel flips
   1 ULP on fp16/bf16 for non-trivial alpha), complex or 0-dim-tensor alpha,
-  broadcast, other dtypes, and non-NPU tensors;
+  other broadcast patterns, other dtypes, and non-NPU tensors;
 * calls that may need gradients: ``add.Tensor`` is registered with an
   Autograd fallthrough, so the override would own the backward while the
   kernel returns a grad-less ``empty_like``; grad-requiring calls take the
@@ -51,6 +50,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils.integer_binary import integer_binary
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import libentry
 
 __all__ = ["add"]
@@ -145,10 +146,46 @@ def _try_hw_add(A, B, alpha):
     return out
 
 
+@triton.jit
+def _add_scalar_kernel(x, out, n, value, BLOCK: tl.constexpr):
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        a = tl.load(x + i, i < n, other=0)
+        tl.store(out + i, a + value, i < n)
+
+
 def add(A, B, *, alpha=1):
     # Dispatch log per repo convention (asserted by tests via
     # utils.gems_log_prefix): _ascend overrides log GEMS_<VENDOR> <OP>.
     logger.debug("GEMS_ASCEND ADD")
+    # Wrapped CPU doubles participate in FP32 arithmetic. Passing the host
+    # value avoids both an FP64 device load and a copy during graph capture.
+    if (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.device.type == "npu"
+        and B.device.type == "cpu"
+        and B.ndim == 0
+        and A.ndim > 0
+        and B.dtype == torch.float64
+        and A.dtype == torch.float32
+        and type(alpha) is int
+        and alpha == 1
+        and not (torch.is_grad_enabled() and (A.requires_grad or B.requires_grad))
+        and A.is_contiguous()
+        and 0 < A.numel() < 2**31
+    ):
+        out = torch.empty_like(A)
+        n = A.numel()
+        cores = _add_vector_cores(A.device.index)
+        block = _add_hw_block(n, cores)
+        launch(
+            _add_scalar_kernel,
+            min(cores, triton.cdiv(n, block)),
+            (A, out),
+            (n, B.item(), block),
+        )
+        return out
     if (
         isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
@@ -157,6 +194,10 @@ def add(A, B, *, alpha=1):
     ):
         if B.device != A.device:
             B = B.to(A.device)
+        if A.dtype in (torch.int32, torch.int64):
+            result = integer_binary(A, B, alpha, False)
+            if result is not None:
+                return result
         hw = _try_hw_add(A, B, alpha)
         if hw is not None:
             return hw
