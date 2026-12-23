@@ -69,9 +69,13 @@ def _fill_short_rows_kernel(
         row = pid * BLOCK + tl.arange(0, BLOCK)
         live = row < rows
         fill = tl.load(mask + row, live, other=False)
-        i = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
-        a = tl.load(x + i, live[:, None], other=0)
-        tl.store(out + i, tl.where(fill[:, None], value, a), live[:, None])
+        if WIDTH == 1:
+            a = tl.load(x + row, live, other=0)
+            tl.store(out + row, tl.where(fill, value, a), live)
+        else:
+            i = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
+            a = tl.load(x + i, live[:, None], other=0)
+            tl.store(out + i, tl.where(fill[:, None], value, a), live[:, None])
 
 
 @triton.jit
@@ -95,13 +99,10 @@ def _fill_rows_kernel(
 
 def _fill_dense(inp, mask, value, inplace):
     if (
-        inp.dtype in (torch.bfloat16, torch.int32)
+        inp.dtype in (torch.bfloat16, torch.int32, torch.float32)
         and mask.dtype == torch.bool
         and inp.device == mask.device
         and inp.device.type == "npu"
-        and inp.ndim >= 2
-        and mask.ndim == inp.ndim
-        and mask.size(0) == mask.numel() == inp.size(0)
         and inp.is_contiguous()
         and mask.is_contiguous()
         and 0 < inp.numel() < 2**31
@@ -109,10 +110,19 @@ def _fill_dense(inp, mask, value, inplace):
         and -256 <= value <= 256
         and not inp.is_neg()
     ):
-        width = inp.numel() // inp.size(0)
-        if inp.dtype == torch.int32 and 1 < width <= 16:
-            rows = inp.size(0)
-            block = 64
+        if mask.shape == inp.shape and inp.dtype != torch.bfloat16:
+            width = 1
+        elif (
+            inp.ndim >= 2
+            and mask.ndim == inp.ndim
+            and mask.size(0) == mask.numel() == inp.size(0)
+        ):
+            width = inp.numel() // inp.size(0)
+        else:
+            return None
+        if inp.dtype != torch.bfloat16 and width <= 16:
+            rows = mask.numel()
+            block = 64 if width > 1 else (256 if rows <= 32768 else 2048)
             out = inp if inplace else torch.empty_like(inp)
             cores = get_vector_core_count(inp.device, CORE_NUM)
             launch(

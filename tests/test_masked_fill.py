@@ -452,3 +452,18 @@ def test_masked_fill_ascend_trace_rows(inplace, short):
     assert torch.equal(
         actual.cpu().view(torch.int16), x.masked_fill(mask, -3).view(torch.int16)
     )
+
+
+@pytest.mark.masked_fill
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend masked_fill workload"
+)
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_masked_fill_ascend_trace_dense(dtype, inplace):
+    x = torch.arange(24527 * 8, dtype=dtype).reshape(-1, 8)
+    mask = x.remainder(3) == 1
+    fn = flag_gems.masked_fill_ if inplace else flag_gems.masked_fill
+    actual = fn(x.to(flag_gems.device), mask.to(flag_gems.device), -7)
+    assert torch.equal(actual.cpu(), x.masked_fill(mask, -7))
