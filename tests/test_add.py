@@ -620,3 +620,13 @@ def test_add_ascend_trace_broadcast(mixed):
     actual = flag_gems.add(x.to(flag_gems.device), y.to(flag_gems.device))
     assert actual.dtype == torch.int64
     assert torch.equal(actual.cpu(), torch.add(x, y))
+
+
+@pytest.mark.add
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend add workload")
+def test_add_ascend_trace_wrapped_integer():
+    x = torch.tensor([-(2**31), 2**31 - 1, 0, 1, -1], dtype=torch.int32).repeat(307)
+    y = torch.tensor(2**42 + 7, dtype=torch.int64)
+    actual = flag_gems.add(x.to(flag_gems.device), y.to(flag_gems.device))
+    assert actual.dtype == torch.int32
+    assert torch.equal(actual.cpu(), torch.add(x, y))

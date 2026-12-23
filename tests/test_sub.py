@@ -425,3 +425,13 @@ def test_sub_ascend_trace_broadcast(mixed):
             y.reshape(1, -1).to(flag_gems.device), x.to(flag_gems.device)
         )
         assert torch.equal(reverse.cpu(), y - x)
+
+
+@pytest.mark.sub
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sub workload")
+def test_sub_ascend_trace_wrapped_integer():
+    x = torch.tensor([-(2**31), 2**31 - 1, 0, 1, -1], dtype=torch.int32).repeat(307)
+    y = torch.tensor(2**42 + 7, dtype=torch.int64)
+    actual = flag_gems.sub(x.to(flag_gems.device), y.to(flag_gems.device))
+    assert actual.dtype == torch.int32
+    assert torch.equal(actual.cpu(), torch.sub(x, y))

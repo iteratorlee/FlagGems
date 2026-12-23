@@ -98,12 +98,23 @@ def _integer_binary_kernel(
         tl.store(out + i, result, live)
 
 
+@triton.jit
+def _wrapped_int_kernel(x, y, out, n, SUB: tl.constexpr, BLOCK: tl.constexpr):
+    # A zero-dimensional int64 tensor does not promote an int32 vector.
+    # Only the low word contributes to the modulo-2**32 result.
+    value = tl.load(y)
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        a = tl.load(x + i, i < n, other=0)
+        tl.store(out + i, a - value if SUB else a + value, i < n)
+
+
 def integer_binary(a, b, alpha, subtract):
     if not (
         type(alpha) is int
         and alpha == 1
         and b.dtype == torch.int64
-        and (a.dtype == torch.int64 or (a.dtype == torch.int32 and a.shape == b.shape))
+        and a.dtype in (torch.int32, torch.int64)
         and a.device.type == "npu"
         and b.device == a.device
         and a.is_contiguous()
@@ -113,6 +124,20 @@ def integer_binary(a, b, alpha, subtract):
     ):
         return None
     shape = a.shape
+    if a.dtype == torch.int32 and a.shape != b.shape:
+        if b.ndim:
+            return None
+        n = a.numel()
+        block = 128 if n <= 8192 else 1024
+        out = torch.empty_like(a)
+        cores = get_vector_core_count(a.device, CORE_NUM)
+        launch(
+            _wrapped_int_kernel,
+            min(cores, triton.cdiv(n, block)),
+            (a, b.unsqueeze(-1).view(torch.int32), out),
+            (n, subtract, block),
+        )
+        return out
     outer = reverse = False
     if a.shape == b.shape:
         width = 0
