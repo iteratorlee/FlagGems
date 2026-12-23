@@ -270,3 +270,33 @@ def test_where_invalid_broadcast_raises_runtime_error(with_out, uniform):
             flag_gems.where_self_out(condition, left, right, out=out)
         else:
             flag_gems.where_self(condition, left, right)
+
+
+@pytest.mark.where_self
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend where_self workload"
+)
+@pytest.mark.parametrize("width", [512, 20480])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_where_ascend_trace_rows(width, scalar):
+    # Raw words include signed zeros, subnormals and NaNs.
+    bits = torch.arange(129 * width).to(torch.int16).reshape(129, 1, width)
+    x = bits.view(torch.bfloat16)
+    y = torch.tensor(-0.0, dtype=x.dtype) if scalar else x.flip(0)
+    cond = torch.arange(len(x)).view(-1, 1, 1).remainder(2) == 0
+    actual = flag_gems.where_self(*(t.to(flag_gems.device) for t in (cond, x, y)))
+    expected = torch.where(cond, x.view(torch.int16), y.view(torch.int16))
+    assert torch.equal(actual.cpu().view(torch.int16), expected)
+
+
+@pytest.mark.where_self
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend where_self workload"
+)
+@pytest.mark.parametrize("scalar", ["x", "y", "neither"])
+def test_where_ascend_trace_int64(scalar):
+    cond = torch.arange(32771).remainder(3) == 0
+    x = torch.tensor(-(2**63)) if scalar == "x" else torch.arange(len(cond)) * 2**32
+    y = torch.tensor(2**63 - 1) if scalar == "y" else -torch.arange(len(cond))
+    actual = flag_gems.where_self(*(t.to(flag_gems.device) for t in (cond, x, y)))
+    assert torch.equal(actual.cpu(), torch.where(cond, x, y))

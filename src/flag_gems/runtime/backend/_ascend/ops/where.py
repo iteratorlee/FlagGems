@@ -19,6 +19,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM, get_vector_core_count
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
@@ -229,8 +231,158 @@ def where_self_out(condition, self, other, out=None):
     return out
 
 
+@triton.jit
+def _where_rows_kernel(
+    condition,
+    x,
+    y,
+    out,
+    rows,
+    WIDTH: tl.constexpr,
+    TILE: tl.constexpr,
+    PARTS: tl.constexpr,
+    SCALAR: tl.constexpr,
+    FULL: tl.constexpr,
+):
+    cols = tl.arange(0, WIDTH)
+    if SCALAR:
+        fill = tl.load(y)
+    if PARTS > 1:
+        # Each tile lies within one row, so only one input is needed.
+        for pid in range(tl.program_id(0), rows * PARTS, tl.num_programs(0)):
+            offset = pid * WIDTH + cols
+            if tl.load(condition + pid // PARTS):
+                tl.store(out + offset, tl.load(x + offset))
+            else:
+                if SCALAR:
+                    tl.store(out + offset, tl.full((WIDTH,), fill, tl.int16))
+                else:
+                    tl.store(out + offset, tl.load(y + offset))
+        return
+    for pid in range(tl.program_id(0), tl.cdiv(rows, TILE), tl.num_programs(0)):
+        row = pid * TILE + tl.arange(0, TILE)
+        live = True if FULL else row < rows
+        pred = tl.load(condition + row, live, other=False)
+        offset = row[:, None] * WIDTH + cols[None, :]
+        mask = True if FULL else live[:, None]
+        a = tl.load(x + offset, mask, other=0)
+        b = fill if SCALAR else tl.load(y + offset, mask, other=0)
+        tl.store(out + offset, tl.where(pred[:, None], a, b), mask)
+
+
+def _where_rows(condition, x, y):
+    if not (
+        x.ndim >= 2
+        and x.dtype == y.dtype == torch.bfloat16
+        and condition.dtype == torch.bool
+        and condition.ndim == x.ndim
+        and condition.size(0) == condition.numel() == x.size(0)
+        and (y.ndim == 0 or x.shape == y.shape)
+        and x.device == y.device == condition.device
+        and x.device.type == "npu"
+        and x.is_contiguous()
+        and y.is_contiguous()
+        and condition.is_contiguous()
+        and 0 < x.numel() < 2**31
+    ):
+        return None
+    rows = x.size(0)
+    width = x.numel() // rows
+    parts = 1
+    while width > 8192 and width % 2 == 0:
+        width //= 2
+        parts *= 2
+    if width % 16 or width > 8192:
+        return None
+    tile = 1 << ((8192 // width).bit_length() - 1)
+    out = torch.empty_like(x)
+    cores = get_vector_core_count(x.device, CORE_NUM)
+    # Select raw words to preserve signed zeros and NaN payloads.
+    launch(
+        _where_rows_kernel,
+        min(cores, triton.cdiv(rows * parts, tile)),
+        (condition, x.view(torch.int16), y.view(torch.int16), out.view(torch.int16)),
+        (rows, width, tile, parts, y.ndim == 0, rows % tile == 0),
+    )
+    return out
+
+
+@triton.jit
+def _where_i64_kernel(
+    condition,
+    x,
+    y,
+    out,
+    n,
+    X_SCALAR: tl.constexpr,
+    Y_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    word = tl.arange(0, 2)
+    if X_SCALAR:
+        a0, a1 = tl.load(x), tl.load(x + 1)
+    if Y_SCALAR:
+        b0, b1 = tl.load(y), tl.load(y + 1)
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        live = i < n
+        offsets = i[:, None] * 2 + word[None, :]
+        pred = tl.load(condition + i, live, other=False)
+        if X_SCALAR or Y_SCALAR:
+            # Broadcasting a two-word row can scalarize on Ascend. Broadcast
+            # its low and high words independently and interleave once.
+            if not X_SCALAR:
+                a0, a1 = tl.split(tl.load(x + offsets, live[:, None], other=0))
+            if not Y_SCALAR:
+                b0, b1 = tl.split(tl.load(y + offsets, live[:, None], other=0))
+            value = tl.join(tl.where(pred, a0, b0), tl.where(pred, a1, b1))
+        else:
+            a = tl.load(x + offsets, live[:, None], other=0)
+            b = tl.load(y + offsets, live[:, None], other=0)
+            value = tl.where(pred[:, None], a, b)
+        tl.store(out + offsets, value, live[:, None])
+
+
+def _where_i64(condition, x, y):
+    if not (
+        x.dtype == y.dtype == torch.int64
+        and condition.dtype == torch.bool
+        and (not x.ndim or x.shape == condition.shape)
+        and (not y.ndim or y.shape == condition.shape)
+        and x.device.type == "npu"
+        and x.device == y.device == condition.device
+        and x.is_contiguous()
+        and y.is_contiguous()
+        and condition.is_contiguous()
+        and 0 < condition.numel() < 2**30
+    ):
+        return None
+    n = condition.numel()
+    out = x.new_empty(condition.shape)
+    block = 1024 if n >= 32768 else 256
+    cores = get_vector_core_count(x.device, CORE_NUM)
+    launch(
+        _where_i64_kernel,
+        min(cores, triton.cdiv(n, block)),
+        (
+            condition,
+            x.unsqueeze(-1).view(torch.int32),
+            y.unsqueeze(-1).view(torch.int32),
+            out.unsqueeze(-1).view(torch.int32),
+        ),
+        (n, not x.ndim, not y.ndim, block),
+    )
+    return out
+
+
 def where_self(condition, self, other):
     logger.debug("GEMS_ASCEND WHERE_SELF")
+    if all(isinstance(t, torch.Tensor) for t in (condition, self, other)):
+        result = (_where_i64 if self.dtype == torch.int64 else _where_rows)(
+            condition, self, other
+        )
+        if result is not None:
+            return result
     return where_self_out(condition, self, other)
 
 

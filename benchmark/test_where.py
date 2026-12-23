@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -54,4 +56,23 @@ def test_where_self_out():
         torch_op=torch.where,
         dtypes=consts.FLOAT_DTYPES,
     )
+    bench.run()
+
+
+class AscendWhereBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        cond = torch.randint(0, 2, (32768, 1, 1), device=self.device, dtype=torch.bool)
+        x = torch.randn(32768, 1, 512, device=self.device, dtype=dtype)
+        yield cond, x, x.new_zeros(())
+
+
+@pytest.mark.where_self
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend where_self workload"
+)
+def test_where_self_ascend_trace():
+    bench = AscendWhereBenchmark(
+        op_name="where_self", torch_op=torch.where, dtypes=[torch.bfloat16]
+    )
+    bench.set_gems(flag_gems.where_self)
     bench.run()
